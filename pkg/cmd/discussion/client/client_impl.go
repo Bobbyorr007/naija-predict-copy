@@ -358,8 +358,49 @@ func (c *discussionClient) Search(repo ghrepo.Interface, filters SearchFilters, 
 	return &result, nil
 }
 
-func (c *discussionClient) GetByNumber(_ ghrepo.Interface, _ int) (*Discussion, error) {
-	return nil, fmt.Errorf("not implemented")
+func (c *discussionClient) GetByNumber(repo ghrepo.Interface, number int) (*Discussion, error) {
+	var query struct {
+		Repository struct {
+			HasDiscussionsEnabled bool
+			Discussion            *struct {
+				discussionListNode
+				Body     string
+				Comments struct {
+					TotalCount int
+				}
+			} `graphql:"discussion(number: $number)"`
+		} `graphql:"repository(owner: $owner, name: $name)"`
+	}
+
+	variables := map[string]interface{}{
+		"owner":  githubv4.String(repo.RepoOwner()),
+		"name":   githubv4.String(repo.RepoName()),
+		"number": githubv4.Int(number),
+	}
+
+	err := c.gql.Query(repo.RepoHost(), "DiscussionByNumber", &query, variables)
+	if err != nil {
+		return nil, err
+	}
+	if !query.Repository.HasDiscussionsEnabled {
+		return nil, fmt.Errorf("the '%s/%s' repository has discussions disabled", repo.RepoOwner(), repo.RepoName())
+	}
+	if query.Repository.Discussion == nil {
+		return nil, fmt.Errorf("discussion #%d not found in '%s/%s'", number, repo.RepoOwner(), repo.RepoName())
+	}
+
+	d := mapDiscussionFromListNode(query.Repository.Discussion.discussionListNode)
+	d.Body = query.Repository.Discussion.Body
+	d.Comments = DiscussionCommentList{TotalCount: query.Repository.Discussion.Comments.TotalCount}
+
+	for _, rg := range query.Repository.Discussion.ReactionGroups {
+		d.ReactionGroups = append(d.ReactionGroups, ReactionGroup{
+			Content:    rg.Content,
+			TotalCount: rg.Users.TotalCount,
+		})
+	}
+
+	return &d, nil
 }
 
 func (c *discussionClient) GetWithComments(_ ghrepo.Interface, _ int, _ int, _ string) (*Discussion, error) {
