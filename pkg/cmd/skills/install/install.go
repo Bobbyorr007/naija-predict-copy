@@ -47,15 +47,16 @@ type InstallOptions struct {
 	GitClient  *git.Client
 	Remotes    func() (ghContext.Remotes, error)
 
-	SkillSource  string // owner/repo or local path (when --from-local is set)
-	SkillName    string // possibly with @version suffix
-	Agent        string
-	Scope        string
-	ScopeChanged bool // true when --scope was explicitly set
-	Pin          string
-	Dir          string // overrides --agent and --scope
-	Force        bool
-	FromLocal    bool // treat SkillSource as a local directory path
+	SkillSource     string // owner/repo or local path (when --from-local is set)
+	SkillName       string // possibly with @version suffix
+	Agent           string
+	Scope           string
+	ScopeChanged    bool // true when --scope was explicitly set
+	Pin             string
+	Dir             string // overrides --agent and --scope
+	Force           bool
+	FromLocal       bool // treat SkillSource as a local directory path
+	AllowHiddenDirs bool // include skills in dot-prefixed directories
 
 	repo      ghrepo.Interface // set when SkillSource is a GitHub repository
 	localPath string           // set when FromLocal is true
@@ -161,6 +162,9 @@ func NewCmdInstall(f *cmdutil.Factory, telemetry ghtelemetry.CommandRecorder, ru
 
 			# Pin to a specific git ref
 			$ gh skill install github/awesome-copilot git-commit --pin v2.0.0
+
+			# Install skills from hidden directories (e.g. .claude/skills/)
+			$ gh skill install owner/repo --allow-hidden-dirs
 		`),
 		Aliases: []string{"add"},
 		Args:    cobra.MaximumNArgs(2),
@@ -204,6 +208,7 @@ func NewCmdInstall(f *cmdutil.Factory, telemetry ghtelemetry.CommandRecorder, ru
 	cmd.Flags().StringVar(&opts.Dir, "dir", "", "Install to a custom directory (overrides --agent and --scope)")
 	cmd.Flags().BoolVarP(&opts.Force, "force", "f", false, "Overwrite existing skills without prompting")
 	cmd.Flags().BoolVar(&opts.FromLocal, "from-local", false, "Treat the argument as a local directory path instead of a repository")
+	cmd.Flags().BoolVar(&opts.AllowHiddenDirs, "allow-hidden-dirs", false, "Include skills in hidden directories (e.g. .claude/skills/, .agents/skills/)")
 	cmdutil.DisableAuthCheckFlag(cmd.Flags().Lookup("from-local"))
 
 	return cmd
@@ -415,10 +420,16 @@ func runLocalInstall(opts *InstallOptions) error {
 	}
 
 	opts.IO.StartProgressIndicatorWithLabel("Discovering skills")
-	skills, err := discovery.DiscoverLocalSkills(absSource)
+	skills, err := discovery.DiscoverLocalSkillsWithOptions(absSource, discovery.DiscoverOptions{
+		AllowHiddenDirs: opts.AllowHiddenDirs,
+	})
 	opts.IO.StopProgressIndicator()
 	if err != nil {
 		return err
+	}
+
+	if discovery.HasHiddenDirSkills(skills) {
+		printHiddenDirWarning(opts.IO.ErrOut, cs)
 	}
 
 	if canPrompt {
@@ -550,7 +561,9 @@ func resolveVersion(opts *InstallOptions, client *api.Client, hostname string) (
 
 func discoverSkills(opts *InstallOptions, client *api.Client, hostname string, resolved *discovery.ResolvedRef) ([]discovery.Skill, error) {
 	opts.IO.StartProgressIndicatorWithLabel("Discovering skills")
-	skills, err := discovery.DiscoverSkills(client, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), resolved.SHA)
+	skills, err := discovery.DiscoverSkillsWithOptions(client, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), resolved.SHA, discovery.DiscoverOptions{
+		AllowHiddenDirs: opts.AllowHiddenDirs,
+	})
 	opts.IO.StopProgressIndicator()
 	if err != nil {
 		var treeTooLarge *discovery.TreeTooLargeError
@@ -560,6 +573,9 @@ func discoverSkills(opts *InstallOptions, client *api.Client, hostname string, r
 			return nil, err
 		}
 		return nil, err
+	}
+	if discovery.HasHiddenDirSkills(skills) {
+		printHiddenDirWarning(opts.IO.ErrOut, opts.IO.ColorScheme())
 	}
 	logConventions(opts.IO, skills)
 	for _, s := range skills {
@@ -1057,4 +1073,11 @@ func printReviewHint(w io.Writer, cs *iostreams.ColorScheme, repo, sha string, s
 		}
 	}
 	fmt.Fprintln(w)
+}
+
+// printHiddenDirWarning warns that skills found in hidden directories may be
+// installed copies from another publisher rather than original publications.
+func printHiddenDirWarning(w io.Writer, cs *iostreams.ColorScheme) {
+	fmt.Fprintf(w, "%s Skills in hidden directories (e.g. .claude/, .agents/) may be installed copies\n"+
+		"  from another publisher. Verify the skill's origin and check for a canonical source.\n", cs.WarningIcon())
 }
