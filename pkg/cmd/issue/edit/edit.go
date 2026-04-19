@@ -31,9 +31,11 @@ type EditOptions struct {
 	FieldsToEditSurvey func(prShared.EditPrompter, *prShared.Editable) error
 	EditFieldsSurvey   func(prShared.EditPrompter, *prShared.Editable, string) error
 	FetchOptions       func(*api.Client, ghrepo.Interface, *prShared.Editable, gh.ProjectsV1Support) error
+	TitledEditSurvey   func(string, string) (string, string, error)
 
 	IssueNumbers []int
 	Interactive  bool
+	EditorMode   bool
 
 	prShared.Editable
 }
@@ -47,6 +49,7 @@ func NewCmdEdit(f *cmdutil.Factory, runF func(*EditOptions) error) *cobra.Comman
 		EditFieldsSurvey:   prShared.EditFieldsSurvey,
 		FetchOptions:       prShared.FetchOptions,
 		Prompter:           f.Prompter,
+		TitledEditSurvey:   prShared.TitledEditSurvey(&prShared.UserEditor{Config: f.Config, IO: f.IOStreams}),
 	}
 
 	var bodyFile string
@@ -76,6 +79,7 @@ func NewCmdEdit(f *cmdutil.Factory, runF func(*EditOptions) error) *cobra.Comman
 			$ gh issue edit 23 --remove-milestone
 			$ gh issue edit 23 --body-file body.txt
 			$ gh issue edit 23 34 --add-label "help wanted"
+			$ gh issue edit 23 --editor
 		`),
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -148,7 +152,24 @@ func NewCmdEdit(f *cmdutil.Factory, runF func(*EditOptions) error) *cobra.Comman
 				// see the `Editable.MilestoneId` method.
 			}
 
-			if !opts.Editable.Dirty() {
+			opts.EditorMode, err = prShared.InitEditorMode(f, opts.EditorMode, false, opts.IO.CanPrompt())
+			if err != nil {
+				return err
+			}
+
+			// When editor mode was enabled via config (prefer_editor_prompt)
+			// rather than the --editor flag, silently disable it if the user
+			// provided flags that conflict, so scripted usage isn't broken.
+			editorFlagExplicit := flags.Changed("editor")
+			if opts.EditorMode && !editorFlagExplicit && (opts.Editable.Dirty() || len(opts.IssueNumbers) > 1) {
+				opts.EditorMode = false
+			}
+
+			if opts.EditorMode && (bodyProvided || bodyFileProvided) {
+				return cmdutil.FlagErrorf("specify only one of `--body`, `--body-file`, or `--editor`")
+			}
+
+			if !opts.Editable.Dirty() && !opts.EditorMode {
 				opts.Interactive = true
 			}
 
@@ -158,6 +179,10 @@ func NewCmdEdit(f *cmdutil.Factory, runF func(*EditOptions) error) *cobra.Comman
 
 			if opts.Interactive && len(opts.IssueNumbers) > 1 {
 				return cmdutil.FlagErrorf("multiple issues cannot be edited interactively")
+			}
+
+			if opts.EditorMode && len(opts.IssueNumbers) > 1 {
+				return cmdutil.FlagErrorf("multiple issues cannot be edited with --editor")
 			}
 
 			if runF != nil {
@@ -179,6 +204,7 @@ func NewCmdEdit(f *cmdutil.Factory, runF func(*EditOptions) error) *cobra.Comman
 	cmd.Flags().StringSliceVar(&opts.Editable.Projects.Remove, "remove-project", nil, "Remove the issue from projects by `title`")
 	cmd.Flags().StringVarP(&opts.Editable.Milestone.Value, "milestone", "m", "", "Edit the milestone the issue belongs to by `name`")
 	cmd.Flags().BoolVar(&removeMilestone, "remove-milestone", false, "Remove the milestone association from the issue")
+	cmd.Flags().BoolVarP(&opts.EditorMode, "editor", "e", false, "Skip prompts and open the text editor to write the title and body in.\nThe first line is the title and the remaining text is the body.")
 
 	return cmd
 }
@@ -201,6 +227,10 @@ func editRun(opts *EditOptions) error {
 		if err != nil {
 			return err
 		}
+	}
+	if opts.EditorMode {
+		editable.Title.Edited = true
+		editable.Body.Edited = true
 	}
 
 	if opts.Detector == nil {
@@ -247,19 +277,22 @@ func editRun(opts *EditOptions) error {
 	}
 
 	// Fetch editable shared fields once for all issues.
-	apiClient := api.NewClientFromHTTP(httpClient)
+	// Skip when in editor mode since we only need title and body.
+	if !opts.EditorMode {
+		apiClient := api.NewClientFromHTTP(httpClient)
 
-	// Wire up search function for assignees when ApiActorsSupported is available.
-	// Interactive mode only supports a single issue, so we use its ID for the search query.
-	if issueFeatures.ApiActorsSupported && opts.Interactive && len(issues) == 1 {
-		editable.AssigneeSearchFunc = prShared.AssigneeSearchFunc(apiClient, baseRepo, issues[0].ID)
-	}
+		// Wire up search function for assignees when ApiActorsSupported is available.
+		// Interactive mode only supports a single issue, so we use its ID for the search query.
+		if issueFeatures.ApiActorsSupported && opts.Interactive && len(issues) == 1 {
+			editable.AssigneeSearchFunc = prShared.AssigneeSearchFunc(apiClient, baseRepo, issues[0].ID)
+		}
 
-	opts.IO.StartProgressIndicatorWithLabel("Fetching repository information")
-	err = opts.FetchOptions(apiClient, baseRepo, &editable, opts.Detector.ProjectsV1())
-	opts.IO.StopProgressIndicator()
-	if err != nil {
-		return err
+		opts.IO.StartProgressIndicatorWithLabel("Fetching repository information")
+		err = opts.FetchOptions(apiClient, baseRepo, &editable, opts.Detector.ProjectsV1())
+		opts.IO.StopProgressIndicator()
+		if err != nil {
+			return err
+		}
 	}
 
 	// Update all issues in parallel.
@@ -268,7 +301,7 @@ func editRun(opts *EditOptions) error {
 	g := sync.WaitGroup{}
 
 	// Only show progress if we will not prompt below or the survey will break up the progress indicator.
-	if !opts.Interactive {
+	if !opts.Interactive && !opts.EditorMode {
 		opts.IO.StartProgressIndicatorWithLabel(fmt.Sprintf("Updating %d issues", len(issues)))
 	}
 
@@ -299,7 +332,15 @@ func editRun(opts *EditOptions) error {
 		}
 
 		// Allow interactive prompts for one issue; failed earlier if multiple issues specified.
-		if opts.Interactive {
+		if opts.EditorMode {
+			editable.Title.Value, editable.Body.Value, err = opts.TitledEditSurvey(issue.Title, issue.Body)
+			if err != nil {
+				return err
+			}
+			if editable.Title.Value == "" {
+				return fmt.Errorf("title can't be blank")
+			}
+		} else if opts.Interactive {
 			editorCommand, err := opts.DetermineEditor()
 			if err != nil {
 				return err
